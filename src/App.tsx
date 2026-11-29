@@ -5807,7 +5807,11 @@ export default function App() {
   const [showReleasesModal, setShowReleasesModal] = useState(false);
   const [pendingPlan, setPendingPlan] = useState<null | '1yr' | '2yr' | 'ebooks'>(null);
 
+  // Auto-opening the release notes on a new version is disabled for now; they stay
+  // available from the user menu. Set to true to show them once per version again.
+  const AUTO_OPEN_RELEASE_NOTES = false;
   useEffect(() => {
+    if (!AUTO_OPEN_RELEASE_NOTES) return;
     if (localStorage.getItem(RELEASE_NOTES_STORAGE_KEY) === RELEASE_NOTES_VERSION) return;
 
     localStorage.setItem(RELEASE_NOTES_STORAGE_KEY, RELEASE_NOTES_VERSION);
