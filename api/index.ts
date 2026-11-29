@@ -13,6 +13,7 @@ import { createSimilarityAttemptsAdminRouter } from "../features/similarity/atte
 import { loadQuestionSubtopics } from "../features/similarity/subtopics.js";
 import { loadMainsSyllabusQuestions } from "../features/taxonomy/mains.js";
 import { createQuestionReviewRouter } from "../features/question-review.js";
+import { toPublicQuestion, toPublicQuestionList } from "../features/public-question.js";
 import { StatisticsService } from "../features/statistics/service.js";
 import { createLeaderboardRouter } from "../features/statistics/router.js";
 import { ensureLoginProfile, managedUsersQuery } from "../features/statistics/login-profile.js";
@@ -490,12 +491,23 @@ async function isCacheStale(): Promise<boolean> {
   return false;
 }
 
-async function getQuestions() {
+// Concurrent requests on a cold instance (e.g. the parallel page fetches) share
+// one database read instead of each reading the whole collection.
+let questionsLoading: Promise<any[]> | null = null;
+
+async function getQuestions(): Promise<any[]> {
   const now = Date.now();
   const withinTTL = questionsCache && (now - cacheTimestamp) < CACHE_TTL;
   if (withinTTL && !(await isCacheStale())) {
-    return questionsCache;
+    return questionsCache!;
   }
+  if (!questionsLoading) {
+    questionsLoading = loadAllQuestions(now).finally(() => { questionsLoading = null; });
+  }
+  return questionsLoading;
+}
+
+async function loadAllQuestions(now: number): Promise<any[]> {
   const { resources } = await questionsContainer.items
     .readAll({ maxItemCount: -1 })
     .fetchAll();
@@ -503,9 +515,10 @@ async function getQuestions() {
   // appear within the Prelims list (stored separately in the state_pcs container).
   const base = resources.filter((r: any) => r.id !== "__cache_version__")
     .map((question: any) => ({ ...question, sourceContainer: "questions" }));
-  questionsCache = (await loadQuestionSubtopics(database, "questions", base)).concat(await getStatePcsQuestions());
+  const loaded = (await loadQuestionSubtopics(database, "questions", base)).concat(await getStatePcsQuestions());
+  questionsCache = loaded;
   cacheTimestamp = now;
-  return questionsCache;
+  return loaded;
 }
 
 // Read all State PCS questions. The container may not exist yet, in which case
@@ -572,15 +585,44 @@ async function getToppersQuestions() {
   return resources;
 }
 
-// API to get all questions (cached)
+// Current question-bank version. The client puts it in the page URLs (?v=...), so
+// pages can be edge-cached for a long time and still change as soon as an admin
+// update bumps the version. One point read, so it stays fast on cold starts.
+serverApp.get("/api/questions/version", async (_req, res) => {
+  try {
+    res.setHeader("Cache-Control", "public, max-age=0, s-maxage=30, stale-while-revalidate=300");
+    res.json({ version: await getCacheVersion() });
+  } catch (error: any) {
+    console.error("Error reading questions version:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Paged full list: small enough for Vercel's edge cache (the single full list is not).
+const PAGED_CACHE = "public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800";
+
+// API to get all questions (cached). ?page=N&pageSize=M returns one page.
 serverApp.get("/api/questions", async (req, res) => {
   try {
+    if (req.query.page !== undefined) {
+      const page = Math.max(0, parseInt(req.query.page as string, 10) || 0);
+      const pageSize = Math.min(5000, Math.max(500, parseInt(req.query.pageSize as string, 10) || 1000));
+      const all = toPublicQuestionList(await getQuestions());
+      res.setHeader("Cache-Control", PAGED_CACHE);
+      return res.json({
+        total: all.length,
+        page,
+        pageSize,
+        pageCount: Math.ceil(all.length / pageSize),
+        questions: all.slice(page * pageSize, (page + 1) * pageSize),
+      });
+    }
     const limit = parseInt(req.query.limit as string, 10);
     if (!isNaN(limit) && limit > 0) {
       try {
         const top = await getTopQuestions(limit);
         res.setHeader("Cache-Control", PUBLIC_CACHE);
-        return res.json(top);
+        return res.json(top.map(toPublicQuestion));
       } catch (e: any) {
         // Composite index may still be building; fall back to cached full read + slice.
         console.warn("getTopQuestions failed, falling back to cached slice:", e?.message);
@@ -590,11 +632,10 @@ serverApp.get("/api/questions", async (req, res) => {
           .sort((a: any, b: any) => String(b.year).localeCompare(String(a.year)) || b.id - a.id)
           .slice(0, limit);
         res.setHeader("Cache-Control", PUBLIC_CACHE);
-        return res.json(top);
+        return res.json(top.map(toPublicQuestion));
       }
     }
-    const questions = await getQuestions();
-    questions.sort((a: any, b: any) => a.id - b.id);
+    const questions = toPublicQuestionList(await getQuestions());
     res.setHeader("Cache-Control", PUBLIC_CACHE);
     res.json(questions);
   } catch (error: any) {
@@ -908,7 +949,7 @@ serverApp.post("/api/admin/upload-questions", async (req, res) => {
       } catch (itemError: any) { results.errors.push(`Error: ${itemError.message}`); }
     }
 
-    if (type === "prelims") { questionsCache = null; cacheTimestamp = 0; }
+    if (type === "prelims") { questionsCache = null; cacheTimestamp = 0; await bumpCacheVersion(); }
     else if (type === "mains") { mainsCache = null; mainsCacheTimestamp = 0; }
     else { toppersCache = null; toppersCacheTimestamp = 0; }
 

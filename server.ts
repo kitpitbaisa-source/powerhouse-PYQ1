@@ -12,6 +12,7 @@ import { createSimilarityAttemptsAdminRouter } from "./features/similarity/attem
 import { loadQuestionSubtopics } from "./features/similarity/subtopics";
 import { loadMainsSyllabusQuestions } from "./features/taxonomy/mains";
 import { createQuestionReviewRouter } from "./features/question-review";
+import { toPublicQuestion, toPublicQuestionList } from "./features/public-question";
 import { StatisticsService } from "./features/statistics/service";
 import { createLeaderboardRouter } from "./features/statistics/router";
 import { ensureLoginProfile, managedUsersQuery } from "./features/statistics/login-profile";
@@ -518,16 +519,36 @@ async function getEnglishQuestions() {
   return englishCache;
 }
 
+// Local dev has no shared cache-version doc; the in-memory load time serves as the version.
+serverApp.get("/api/questions/version", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ version: cacheTimestamp });
+});
+
 // API to get all questions (cached). Supports ?limit=N to return only the
-// top N in display order (year desc, id desc) for fast initial paint.
+// top N in display order (year desc, id desc) for fast initial paint, and
+// ?page=N&pageSize=M to return one page of the full list.
 serverApp.get("/api/questions", async (req, res) => {
   try {
+    if (req.query.page !== undefined) {
+      const page = Math.max(0, parseInt(req.query.page as string, 10) || 0);
+      const pageSize = Math.min(5000, Math.max(500, parseInt(req.query.pageSize as string, 10) || 1000));
+      const all = toPublicQuestionList(await getQuestions());
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({
+        total: all.length,
+        page,
+        pageSize,
+        pageCount: Math.ceil(all.length / pageSize),
+        questions: all.slice(page * pageSize, (page + 1) * pageSize),
+      });
+    }
     const limit = parseInt(req.query.limit as string, 10);
     if (!isNaN(limit) && limit > 0) {
       try {
         const top = await getTopQuestions(limit);
         res.setHeader("Cache-Control", "public, max-age=600, s-maxage=86400, stale-while-revalidate=604800");
-        return res.json(top);
+        return res.json(top.map(toPublicQuestion));
       } catch (e: any) {
         // Composite index may still be building; fall back to cached full read + slice.
         console.warn("getTopQuestions failed, falling back to cached slice:", e?.message);
@@ -537,11 +558,10 @@ serverApp.get("/api/questions", async (req, res) => {
           .sort((a: any, b: any) => String(b.year).localeCompare(String(a.year)) || b.id - a.id)
           .slice(0, limit);
         res.setHeader("Cache-Control", "public, max-age=600, s-maxage=86400, stale-while-revalidate=604800");
-        return res.json(top);
+        return res.json(top.map(toPublicQuestion));
       }
     }
-    const questions = await getQuestions();
-    questions.sort((a: any, b: any) => a.id - b.id);
+    const questions = toPublicQuestionList(await getQuestions());
     res.setHeader("Cache-Control", "public, max-age=600, s-maxage=86400, stale-while-revalidate=604800");
     res.json(questions);
   } catch (error: any) {

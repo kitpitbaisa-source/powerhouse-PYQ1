@@ -4590,9 +4590,22 @@ export default function App() {
     if (showLoading) setIsLoadingQuestions(true);
     try {
       console.log("Fetching questions from API...");
-      const response = await fetch('/api/questions', { cache: 'no-store' });
-      if (!response.ok) throw new Error("API response not ok");
-      const data = await response.json();
+      // Fetch the bank in cacheable pages. The version in the URL changes whenever
+      // the bank is updated, so the browser and Vercel's edge can cache each page
+      // without serving stale questions after an update.
+      const PAGE_SIZE = 1000;
+      const versionRes = await fetch('/api/questions/version', { cache: 'no-cache' });
+      const { version = 0 } = versionRes.ok ? await versionRes.json() : {};
+      const fetchPage = async (page: number) => {
+        const res = await fetch(`/api/questions?page=${page}&pageSize=${PAGE_SIZE}&v=${version}`);
+        if (!res.ok) throw new Error("API response not ok");
+        return res.json() as Promise<{ pageCount: number; questions: Question[] }>;
+      };
+      const first = await fetchPage(0);
+      const rest = await Promise.all(
+        Array.from({ length: Math.max(0, first.pageCount - 1) }, (_, i) => fetchPage(i + 1))
+      );
+      const data = [first, ...rest].flatMap(page => page.questions);
 
       if (Array.isArray(data) && data.length > 0) {
         console.log(`Loaded ${data.length} questions from API`);
