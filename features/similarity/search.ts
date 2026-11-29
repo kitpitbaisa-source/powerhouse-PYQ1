@@ -15,6 +15,7 @@ import { similarityCacheTags } from "./cache-tags.js";
 import { createSimilarityResultStore, runAfterResponse } from "./result-store.js";
 import type { MasterRecord } from "../taxonomy/master.js";
 import { approvedMasterSubtopics, approvedQuestionSubject, loadActiveSubtopicMaster } from "./subtopics.js";
+import { CosmosMainsSimilarityStore, findSimilarMainsQuestions, mainsRankingVersion, mainsSourceContainer } from "./mains-search.js";
 
 const rankingVersion = "concept-cosine-overlap-v7";
 // Score = 0.9 * embedding cosine + a bonus by shared concept IDs (1+ = 0.10, none = 0.075), so 100% needs a perfect cosine.
@@ -315,6 +316,7 @@ export class CosmosSimilarityStore implements SimilarityStore {
 export function createSimilarityRouter(database: Database, permanentAdmins: readonly string[]) {
   const router = express.Router();
   const store = new CosmosSimilarityStore(database);
+  const mainsStore = new CosmosMainsSimilarityStore(database);
   const resultStore = createSimilarityResultStore(database);
   router.get("/", async (req, res) => {
     res.setHeader("Cache-Control", "private, no-store");
@@ -323,11 +325,16 @@ export function createSimilarityRouter(database: Database, permanentAdmins: read
     try {
       const { sourceContainer, questionId } = parsed.data;
       const resultId = `${sourceContainer}:${questionId}`;
-      const stored = await resultStore.read(resultId, rankingVersion);
-      const result = stored ?? await findSimilarQuestions({ sourceContainer, questionId }, undefined, store, permanentAdmins, { unrestricted: true });
+      // Mains questions rank against their own reviewed profiles (see mains-search.ts).
+      const isMains = sourceContainer === mainsSourceContainer;
+      const version = isMains ? mainsRankingVersion : rankingVersion;
+      const stored = await resultStore.read(resultId, version);
+      const result = stored ?? (isMains
+        ? await findSimilarMainsQuestions({ sourceContainer, questionId }, mainsStore)
+        : await findSimilarQuestions({ sourceContainer, questionId }, undefined, store, permanentAdmins, { unrestricted: true }));
       if (!stored && result.status === "ready") {
         await runAfterResponse(resultStore.write({
-          id: resultId, rankingVersion, tags: similarityCacheTags(result.source, result.matches),
+          id: resultId, rankingVersion: version, tags: similarityCacheTags(result.source, result.matches),
           createdAt: new Date().toISOString(), result,
         }));
       }
