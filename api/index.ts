@@ -482,6 +482,15 @@ async function bumpCacheVersion(): Promise<void> {
   localCacheVersion = newVersion;
 }
 
+// Each in-memory list (Mains, Essay, Toppers, CSAT, English) remembers the bank
+// version it was loaded at, so a version bump (admin refresh, question edit,
+// upload) makes every list reload instead of waiting out its TTL.
+const listVersions: Record<string, number> = {};
+async function listIsCurrent(name: string, cached: unknown, loadedAt: number, ttl: number): Promise<boolean> {
+  if (!cached || Date.now() - loadedAt >= ttl) return false;
+  return (await getCacheVersion()) <= (listVersions[name] ?? 0);
+}
+
 async function isCacheStale(): Promise<boolean> {
   const remoteVersion = await getCacheVersion();
   if (remoteVersion > localCacheVersion) {
@@ -552,36 +561,42 @@ async function getTopQuestions(limit: number) {
 
 async function getMainsQuestions() {
   const now = Date.now();
-  if (mainsCache && (now - mainsCacheTimestamp) < CACHE_TTL) {
-    return mainsCache;
+  if (await listIsCurrent("mains", mainsCache, mainsCacheTimestamp, CACHE_TTL)) {
+    return mainsCache!;
   }
+  const version = await getCacheVersion();
   const { resources } = await mainsQuestionsContainer.items
     .readAll({ maxItemCount: -1 })
     .fetchAll();
   mainsCache = await loadMainsSyllabusQuestions(database, resources);
   mainsCacheTimestamp = now;
+  listVersions.mains = version;
   return mainsCache;
 }
 
 async function getEssayQuestions() {
   const now = Date.now();
-  if (essayCache && (now - essayCacheTimestamp) < CACHE_TTL) return essayCache;
+  if (await listIsCurrent("essay", essayCache, essayCacheTimestamp, CACHE_TTL)) return essayCache!;
+  const version = await getCacheVersion();
   const { resources } = await essayQuestionsContainer.items.readAll({ maxItemCount: -1 }).fetchAll();
   essayCache = await loadQuestionSubtopics(database, "essay-questions", resources);
   essayCacheTimestamp = now;
+  listVersions.essay = version;
   return essayCache;
 }
 
 async function getToppersQuestions() {
   const now = Date.now();
-  if (toppersCache && (now - toppersCacheTimestamp) < CACHE_TTL) {
-    return toppersCache;
+  if (await listIsCurrent("toppers", toppersCache, toppersCacheTimestamp, CACHE_TTL)) {
+    return toppersCache!;
   }
+  const version = await getCacheVersion();
   const { resources } = await toppersContainer.items
     .readAll({ maxItemCount: -1 })
     .fetchAll();
   toppersCache = resources;
   toppersCacheTimestamp = now;
+  listVersions.toppers = version;
   return resources;
 }
 
@@ -692,10 +707,12 @@ let csatCacheTimestamp = 0;
 serverApp.get("/api/csat-questions", async (req, res) => {
   try {
     const now = Date.now();
-    if (!csatCache || now - csatCacheTimestamp > 300000) {
+    if (!(await listIsCurrent("csat", csatCache, csatCacheTimestamp, 300000))) {
+      const version = await getCacheVersion();
       const { resources } = await csatQuestionsContainer.items.readAll().fetchAll();
       csatCache = await loadQuestionSubtopics(database, "csat-questions", resources);
       csatCacheTimestamp = now;
+      listVersions.csat = version;
     }
     res.setHeader("Cache-Control", PUBLIC_CACHE);
     res.json(csatCache);
@@ -711,10 +728,12 @@ let englishCacheTimestamp = 0;
 serverApp.get("/api/english-questions", async (req, res) => {
   try {
     const now = Date.now();
-    if (!englishCache || now - englishCacheTimestamp > 300000) {
+    if (!(await listIsCurrent("english", englishCache, englishCacheTimestamp, 300000))) {
+      const version = await getCacheVersion();
       const { resources } = await englishQuestionsContainer.items.readAll().fetchAll();
       englishCache = await loadQuestionSubtopics(database, "english-questions", resources);
       englishCacheTimestamp = now;
+      listVersions.english = version;
     }
     res.setHeader("Cache-Control", PUBLIC_CACHE);
     res.json(englishCache);
@@ -949,9 +968,11 @@ serverApp.post("/api/admin/upload-questions", async (req, res) => {
       } catch (itemError: any) { results.errors.push(`Error: ${itemError.message}`); }
     }
 
-    if (type === "prelims") { questionsCache = null; cacheTimestamp = 0; await bumpCacheVersion(); }
+    if (type === "prelims") { questionsCache = null; cacheTimestamp = 0; }
     else if (type === "mains") { mainsCache = null; mainsCacheTimestamp = 0; }
     else { toppersCache = null; toppersCacheTimestamp = 0; }
+    // Every list URL carries this version, so uploads show up for all users.
+    await bumpCacheVersion();
 
     res.json({ message: "Upload complete", type, ...results, totalInDb: existing.length });
   } catch (error: any) {

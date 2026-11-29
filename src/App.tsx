@@ -4586,16 +4586,30 @@ export default function App() {
     loadRemoteQuestionState(userEmail);
   }, [userEmail]);
 
+  // Question-bank version shared by every list request. It goes into each list URL
+  // (?v=...), so lists are served from the browser/Vercel cache yet change as soon
+  // as an admin refresh, question edit or upload bumps the version.
+  const bankVersionRef = useRef<Promise<number> | null>(null);
+  const getBankVersion = (refresh = false): Promise<number> => {
+    if (refresh || !bankVersionRef.current) {
+      bankVersionRef.current = fetch('/api/questions/version', { cache: 'no-cache' })
+        .then(res => (res.ok ? res.json() : {}))
+        .then((data: { version?: number }) => data.version ?? 0)
+        .catch(() => 0);
+    }
+    return bankVersionRef.current;
+  };
+
   const fetchQuestions = async (showLoading = true) => {
     if (showLoading) setIsLoadingQuestions(true);
     try {
       console.log("Fetching questions from API...");
       // Fetch the bank in cacheable pages. The version in the URL changes whenever
       // the bank is updated, so the browser and Vercel's edge can cache each page
-      // without serving stale questions after an update.
+      // without serving stale questions after an update. A full reload re-reads the
+      // version (admin refresh calls this first), so the other lists pick it up too.
       const PAGE_SIZE = 1000;
-      const versionRes = await fetch('/api/questions/version', { cache: 'no-cache' });
-      const { version = 0 } = versionRes.ok ? await versionRes.json() : {};
+      const version = await getBankVersion(true);
       const fetchPage = async (page: number) => {
         const res = await fetch(`/api/questions?page=${page}&pageSize=${PAGE_SIZE}&v=${version}`);
         if (!res.ok) throw new Error("API response not ok");
@@ -4628,7 +4642,7 @@ export default function App() {
     setIsLoadingMains(true);
     try {
       console.log("Fetching mains questions from API...");
-      const response = await fetch('/api/mains-questions', { cache: 'no-store' });
+      const response = await fetch(`/api/mains-questions?v=${await getBankVersion()}`);
       if (!response.ok) throw new Error("API response not ok");
       const data = await response.json();
       setMainsQuestions(Array.isArray(data) ? dedupeQuestionsById(data) : []);
@@ -4643,7 +4657,7 @@ export default function App() {
   const fetchEssayQuestions = async () => {
     setIsLoadingEssay(true);
     try {
-      const response = await fetch('/api/essay-questions', { cache: 'no-store' });
+      const response = await fetch(`/api/essay-questions?v=${await getBankVersion()}`);
       if (!response.ok) throw new Error("API response not ok");
       const data = await response.json();
       setEssayQuestions(Array.isArray(data) ? dedupeQuestionsById(data) : []);
@@ -4658,7 +4672,7 @@ export default function App() {
   const fetchToppersQuestions = async () => {
     setIsLoadingToppers(true);
     try {
-      const response = await fetch('/api/toppers-copy');
+      const response = await fetch(`/api/toppers-copy?v=${await getBankVersion()}`);
       if (!response.ok) throw new Error("API response not ok");
       const data = await response.json();
       setToppersQuestions(Array.isArray(data) ? data : []);
@@ -4673,7 +4687,7 @@ export default function App() {
   const fetchCSATQuestions = async () => {
     setIsLoadingCSAT(true);
     try {
-      const response = await fetch('/api/csat-questions', { cache: 'no-store' });
+      const response = await fetch(`/api/csat-questions?v=${await getBankVersion()}`);
       if (!response.ok) throw new Error("API response not ok");
       const data = await response.json();
       setCSATQuestions(Array.isArray(data) ? dedupeQuestionsById(data) : []);
@@ -4688,7 +4702,7 @@ export default function App() {
   const fetchEnglishQuestions = async () => {
     setIsLoadingEnglish(true);
     try {
-      const response = await fetch('/api/english-questions', { cache: 'no-store' });
+      const response = await fetch(`/api/english-questions?v=${await getBankVersion()}`);
       if (!response.ok) throw new Error("API response not ok");
       const data = await response.json();
       setEnglishQuestions(Array.isArray(data) ? dedupeQuestionsById(data) : []);
@@ -4703,7 +4717,7 @@ export default function App() {
   // Fast initial paint: fetch the top 100 prelims (display order) from the backend.
   const fetchInitialQuestions = async () => {
     try {
-      const response = await fetch('/api/questions?limit=100', { cache: 'no-store' });
+      const response = await fetch(`/api/questions?limit=100&v=${await getBankVersion()}`);
       if (!response.ok) throw new Error("API response not ok");
       const data = await response.json();
       if (Array.isArray(data) && data.length > 0) {
